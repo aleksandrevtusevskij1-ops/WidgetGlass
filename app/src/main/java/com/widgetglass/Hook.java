@@ -35,16 +35,34 @@ public class Hook implements IXposedHookLoadPackage {
     private Context app;
     private Bitmap wallpaper; // только в фоновом потоке
 
+    private static void log(String s) {
+        android.util.Log.i("WidgetGlass", s);
+        XposedBridge.log("WidgetGlass: " + s);
+    }
+
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
         if (!lp.packageName.equals("com.transsion.hilauncher")) return;
+        log("1. модуль загружен в лаунчер");
         XposedHelpers.findAndHookMethod(AppWidgetHostView.class, "setAppWidget",
                 int.class, AppWidgetProviderInfo.class, new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam p) {
                 AppWidgetProviderInfo info = (AppWidgetProviderInfo) p.args[1];
+                if (info != null) log("2. виджет " + info.provider.flattenToShortString());
                 if (info == null || !KWGT.equals(info.provider.getPackageName())) return;
                 watch((AppWidgetHostView) p.thisObject, (int) p.args[0]);
+            }
+        });
+        // запасной путь, если setAppWidget не вызвался
+        XposedHelpers.findAndHookMethod(AppWidgetHostView.class, "updateAppWidget",
+                android.widget.RemoteViews.class, new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                AppWidgetHostView v = (AppWidgetHostView) p.thisObject;
+                AppWidgetProviderInfo info = v.getAppWidgetInfo();
+                if (info == null || !KWGT.equals(info.provider.getPackageName())) return;
+                watch(v, v.getAppWidgetId());
             }
         });
     }
@@ -72,6 +90,7 @@ public class Hook implements IXposedHookLoadPackage {
 
     private void watch(AppWidgetHostView v, int id) {
         if (!hooked.add(v)) return;
+        log("3. слежу за виджетом KWGT " + id);
         init(v.getContext());
         final Runnable apply = () -> worker.post(() -> render(id));
         final ViewTreeObserver.OnPreDrawListener draw = () -> {
@@ -80,6 +99,7 @@ public class Hook implements IXposedHookLoadPackage {
             State s = widgets.computeIfAbsent(id, k -> new State());
             if (!r.equals(s.rect)) {
                 s.rect = r;
+                log("4. координаты " + r);
                 v.removeCallbacks(apply);
                 v.postDelayed(apply, 700);
             }
@@ -113,7 +133,7 @@ public class Hook implements IXposedHookLoadPackage {
         View cur = v;
         while (cur.getParent() instanceof View) {
             View parent = (View) cur.getParent();
-            if (parent.getClass().getName().contains("Workspace")) {
+            if (isPager(parent)) {
                 int[] o = new int[2];
                 parent.getLocationOnScreen(o);
                 x += o[0];
@@ -127,7 +147,22 @@ public class Hook implements IXposedHookLoadPackage {
             y += cur.getTop() - parent.getScrollY();
             cur = parent;
         }
-        return null;
+        // рабочий стол не опознан: берём положение на экране, только целиком видимое
+        int[] o = new int[2];
+        v.getLocationOnScreen(o);
+        DisplayMetrics m = v.getResources().getDisplayMetrics();
+        if (o[0] < 0 || o[1] < 0 || o[0] + v.getWidth() > m.widthPixels) return null;
+        return new Rect(o[0] + v.getPaddingLeft(), o[1] + v.getPaddingTop(),
+                o[0] + v.getWidth() - v.getPaddingRight(),
+                o[1] + v.getHeight() - v.getPaddingBottom());
+    }
+
+    private static boolean isPager(View v) {
+        for (Class<?> c = v.getClass(); c != null; c = c.getSuperclass()) {
+            String n = c.getSimpleName();
+            if (n.contains("Workspace") || n.contains("PagedView")) return true;
+        }
+        return false;
     }
 
     private Bitmap loadWallpaper() {
@@ -136,7 +171,7 @@ public class Hook implements IXposedHookLoadPackage {
                 .getWallpaperFile(WallpaperManager.FLAG_SYSTEM)) {
             if (fd != null) src = BitmapFactory.decodeFileDescriptor(fd.getFileDescriptor());
         } catch (Throwable e) {
-            XposedBridge.log("WidgetGlass: прямое чтение обоев запрещено: " + e);
+            log("прямое чтение обоев запрещено: " + e);
         }
         if (src == null) {
             try {
@@ -145,12 +180,16 @@ public class Hook implements IXposedHookLoadPackage {
                 try (InputStream in = p.getInputStream()) {
                     src = BitmapFactory.decodeStream(in);
                 }
-                p.waitFor();
+                log("su завершился с кодом " + p.waitFor());
             } catch (Throwable e) {
-                XposedBridge.log("WidgetGlass: su не сработал: " + e);
+                log("su не сработал: " + e);
             }
         }
-        if (src == null) return null;
+        if (src == null) {
+            log("обои прочитать не удалось");
+            return null;
+        }
+        log("5. обои " + src.getWidth() + "x" + src.getHeight());
         // подгоняем под экран так же, как система: заполнить и обрезать по центру
         DisplayMetrics m = new DisplayMetrics();
         app.getSystemService(WindowManager.class).getDefaultDisplay().getRealMetrics(m);
@@ -173,12 +212,13 @@ public class Hook implements IXposedHookLoadPackage {
             if (!r.intersect(0, 0, wallpaper.getWidth(), wallpaper.getHeight())) return;
             Bitmap crop = Bitmap.createBitmap(wallpaper, r.left, r.top, r.width(), r.height());
             String path = save(id, crop);
+            log("6. картинка " + path);
             if (path != null) {
                 st.path = path;
                 send();
             }
         } catch (Throwable e) {
-            XposedBridge.log("WidgetGlass: " + e);
+            log("ошибка: " + e);
         }
     }
 
@@ -230,6 +270,7 @@ public class Hook implements IXposedHookLoadPackage {
             it.putExtra("org.kustom.action.VAR_NAME_ARRAY", names.toArray(new String[0]));
             it.putExtra("org.kustom.action.VAR_VALUE_ARRAY", values.toArray(new String[0]));
             app.sendBroadcast(it);
+            log("7. отправлено в KWGT");
         }
     }
 }
