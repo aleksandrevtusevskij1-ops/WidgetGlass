@@ -140,7 +140,7 @@ public class Hook implements IXposedHookLoadPackage {
         }
         if (src == null) {
             try {
-                Process p = Runtime.getRuntime()
+                java.lang.Process p = Runtime.getRuntime()
                         .exec(new String[]{"su", "-c", "cat /data/system/users/0/wallpaper"});
                 try (InputStream in = p.getInputStream()) {
                     src = BitmapFactory.decodeStream(in);
